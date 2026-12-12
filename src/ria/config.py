@@ -33,6 +33,22 @@ PRICES = {
     "gemini-3.6-flash": {"input": 0.75, "output": 3.75, "cached_input": 0.075},
     "gemini-3.8-flash": {"input": 0.75, "output": 3.75, "cached_input": 0.075},
 }
+# --- Model gateway (src/ria/gateway.py): every model call goes through it ---
+# Route per role: the first model answers. The next one is tried only when a model fails in a way another model can
+# fix: daily quota used up, rate limit or server error after all retries, output that does not match the schema, or
+# a model that no longer exists. Errors that the same request would hit again on any model (bad key, bad request)
+# are not retried on another model. The judge keeps its own model pool (JUDGE_MODELS) but still goes through the
+# gateway for the ledger and budgets.
+FALLBACK_MODEL = "gemini-3.6-flash"
+MODEL_ROUTES = {role: [GEMINI_MODEL, FALLBACK_MODEL] for role in ("router", "sql", "rag", "rewrite")}
+# Daily budget per tenant (a demo visitor session), counted at list prices per quota day (US Pacific). Requests with
+# no tenant (evals, the nightly job, scripts) have no budget. The check runs before each call, so the last call of a
+# tenant can go over by the cost of one call.
+TENANT_DAILY_BUDGET_USD = float(os.getenv("RIA_TENANT_BUDGET_USD", "0.05"))
+TENANT_DAILY_TOKEN_BUDGET = int(os.getenv("RIA_TENANT_TOKEN_BUDGET", "200000"))
+# Fault injection for testing fallback: comma-separated model names that fail with a simulated daily-quota error
+# before any API request is sent. Empty in normal use.
+GATEWAY_FAULTS = {m.strip() for m in os.getenv("RIA_GATEWAY_FAULTS", "").split(",") if m.strip()}
 # Prompt layout: "stable_first" (production) or "question_first" (baseline used only by the caching experiment).
 PROMPT_LAYOUT = "stable_first"
 # Query rewrite before policy retrieval (adopted only if the dev experiment says it helps, see docs/results.md).

@@ -882,3 +882,29 @@ None.
 | v15 | agent (run-v2) | pass | pass | 25.2 | 0.01 | 1.56 |
 | v16 | agent (run-v2) | pass | pass | 15.7 | 0.01 | 1.61 |
 <!-- END cloud_bigquery_parity -->
+
+<!-- BEGIN gateway_probe -->
+### Model gateway: live fallback check (`python scripts/gateway_probe.py`)
+
+Run on 2026-12-12 14:13 (local time), request `39cc341a3200`, with the response cache off. The primary model `gemini-3.5-flash-lite` was made to
+fail with a simulated daily-quota error (fault injection, no request sent), so every call had to be answered by
+`gemini-3.6-flash`. Question: "How many orders were cancelled in January 2011?". Route `data`, trajectory
+`router > sql_agent > combiner > verifier`, verified `True`.
+
+| Node | Model | Outcome | Fallback from | Skipped (quota breaker) |
+|---|---|---|---|---|
+| router | `gemini-3.5-flash-lite` | error |  |  |
+| router | `gemini-3.6-flash` | ok | gemini-3.5-flash-lite |  |
+| sql_agent.write | `gemini-3.6-flash` | ok |  | gemini-3.5-flash-lite |
+| sql_agent.explain | `gemini-3.6-flash` | ok |  | gemini-3.5-flash-lite |
+
+Checks: 4 of 4 passed (every call carries the request id: pass; every primary attempt failed with the simulated fault: pass; every successful call was made by the fallback model (fallback_from or skipped primary): pass; the request completed and the answer was verified: pass).
+
+The first version of the third check required `fallback_from` on every successful call and reported FAIL on this
+run: after the router's primary call failed, the quota breaker skipped the primary model for the two SQL calls, so
+they carry `skipped` instead. That is the designed behaviour, so the check was corrected to accept either, and this
+same run was re-checked from the saved logs (`--request-id 39cc341a3200`) instead of being repeated. One question, one run:
+this shows the fallback path works end to end against the real API. It is not a reliability measurement.
+Successful fallback-model calls: 3. Cost at list prices:
+$0.00269.
+<!-- END gateway_probe -->

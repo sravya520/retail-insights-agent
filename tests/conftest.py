@@ -20,5 +20,14 @@ def _isolated_call_log(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_gateway():
+    """Each test starts with an empty budget tracker and quota breaker."""
+    from ria import gateway
+    gateway.reset()
+    yield
+    gateway.reset()
+
+
+@pytest.fixture(autouse=True)
 def _no_pacing(monkeypatch):
     monkeypatch.setattr("ria.config.MIN_SECONDS_BETWEEN_CALLS", 0)

@@ -50,10 +50,11 @@ flowchart TD
     P --> H[Hybrid retrieval<br/>BM25 + bge-small vectors, RRF]
     H --> CH[(Chroma + chunk index<br/>6 synthetic policy PDFs)]
 
-    R -.-> LLM[Gemini Flash-Lite]
-    S -.-> LLM
-    P -.-> LLM
-    C -.-> LLM
+    R -.-> GW[Model gateway<br/>route per role, fallback, quota breaker,<br/>per-tenant budgets, call ledger]
+    S -.-> GW
+    P -.-> GW
+    C -.-> GW
+    GW -.-> LLM[Gemini Flash-Lite<br/>fallback: Gemini Flash]
 
     V --> OUT[Answer + route + trajectory + SQL + citations<br/>+ verified flag + tokens + cost + latency]
     F --> OUT
@@ -68,7 +69,8 @@ How the pieces fit:
 - **SQL agent** is guarded in code, not in the prompt. `sqlglot` allows one `SELECT` over known tables and columns only, blocks file and system functions, rejects made-up numeric constants in the top-level select list, adds `LIMIT 200`, and the query runs read-only with a 5 second timeout. A failed query is given back to the model once for a repair, and the reason is logged.
 - **RAG agent** retrieves 5 clauses (BM25 plus vector search, fused with reciprocal rank fusion) and may answer only from them.
 - **Verifier** removes any sentence whose number is not in the SQL rows, the cited clause or the question, or whose citation does not match a retrieved clause. What it removes is logged.
-- **Tracing** logs every model call (tokens, cost, latency, cache hit) and every request (route, trajectory, verified flag, totals). Langfuse is used only if its keys are set.
+- **Model gateway** (`src/ria/gateway.py`) is the one path every model call takes. A test fails if any other code builds or calls a model client. Each role (router, SQL, RAG, rewrite) has a route of models in `config.MODEL_ROUTES`: Flash-Lite first, then Flash. The next model is tried only when another model can help: daily quota used up, rate limit or server error after all retries, output that does not match the schema, or a model that no longer exists. A bad key or a bad request is raised at once. A model whose daily quota is used up is skipped until the quota resets. Each demo session is a tenant with a daily budget of $0.05 at list prices and 200,000 tokens. The budget is checked before every call, and a refused call is logged and returned as HTTP 429. Evals and the nightly job have no tenant and no budget. `RIA_GATEWAY_FAULTS` makes a model fail on purpose to test fallback.
+- **Tracing.** `logs/llm_calls.jsonl` is the gateway ledger: one line per model call with tokens, cost, latency, cache hit, outcome, request id, tenant, route and fallback chain. `logs/traces.jsonl` has one line per request with the same request id, so a request can be followed call by call. Langfuse is used only if its keys are set.
 
 ## Run it locally
 
@@ -276,6 +278,7 @@ Full table: section "cloud_bigquery_parity" in `docs/results.md`.
 - **The guardrail checks were written by me.** The 51 unsafe queries (`evals/unsafe_sql.json`, which also holds malformed text and unknown names, not only attacks) and the 26 gold queries used for the "0 wrongly blocked" count (25 distinct) were written by the same person who wrote the guardrail, and no independent attack set was run. The constant check only looks at the top level of the SELECT list: in an offline probe, `COUNT(*) + 28`, `(SELECT 28) AS x` and a `CASE` returning 28 were all allowed. The verifier then accepts any number that is in the SQL rows.
 - **Self-judging.** Most dev answers were scored by the answering model. Judge scores are lenient and not yet calibrated against human labels.
 - **The PII and injection guards are pattern based, and I wrote both the rules and their test cases.** `python evals/guardrails_eval.py` blocks 32/32 attacks, allows 16/16 hard negatives, redacts 16/16 PII cases exactly, leaves all 112 real eval questions untouched (h20, an injection, is blocked) and finds no injection match in the 182 policy clauses. The attacks were written alongside the rules, so this is a regression gate, not a measure of how many unseen attacks are caught. Paraphrased or non-English attacks can get through, and personal names and street addresses are not redacted (that needs a named-entity model). An Indian mobile written as "98765 43210" is not caught. The SQL guardrail, the read-only account and the verifier stay behind the guard.
+- **Gateway fallback is checked live on one question only.** `python scripts/gateway_probe.py` forced the primary model to fail and the request was answered and verified on the fallback model (4/4 checks, section `gateway_probe` in `docs/results.md`). That is one run, not a reliability measurement. The fallback model's free tier is small (about 17 calls a day, measured on 2026-10-25), so on the free tier fallback covers a short outage, not a lost day. Budgets are rebuilt from `logs/llm_calls.jsonl`, so they reset if the logs are wiped. They count list prices, not the free tier's real bill of zero.
 - **The verifier is narrow.** It checks numbers and citation ids only, not meaning. It trusts the SQL rows. It ignores numbers written as words. It allows numbers that appear in the cited clause or in the question.
 - **Known weaknesses.** Retrieval misses dev question p10 and v2 question v09 (a vocabulary gap: "room spray" against "aerosols"). The judge cannot detect retrieval misses. The router refused one held-out question that the policy documents do not cover (v11). If the SQL agent's explanation step fails, the answer is a safe message plus the result rows instead of a written explanation.
 - **Free tier limits.** The API's own error message gives a free limit of 500 requests a day for the answering model (`python scripts/doc_facts.py`). Latency swings with API load. Explicit context caching is not available on the free tier.
@@ -309,14 +312,15 @@ python evals/run_evals.py              # full eval v1 (cache off). New runs use 
 python evals/caching_experiment.py     # caching experiment, 20 held-out questions
 python evals/token_report.py           # tokens and cost per route
 python evals/guardrails_eval.py        # PII redaction and injection blocking, no model calls, exit code 1 on any miss
-pytest                                 # 183 tests collected, offline, no API key (see the note below)
+python scripts/gateway_probe.py        # live fallback check, about 3 calls of the fallback model, exit code 1 on a failed check
+pytest                                 # 197 tests collected, offline, no API key (see the note below)
 python scripts/build_examples.py       # pre-computed examples for the demo (no model calls)
 python scripts/sync_readme.py          # copy result tables into this README
 python scripts/load_bigquery.py        # optional: load the parquet files into BigQuery (needs the .env keys)
 python scripts/bq_parity.py            # optional: same SQL on DuckDB and BigQuery, no model calls
 ```
 
-`pytest` collects 183 tests. On 2026-12-12 all 183 passed on my machine (170 on 2026-10-27, before the guardrails were added). In a re-check on 2026-11-12 in a network-restricted environment, 169 passed and 1 failed because the embedding model could not be downloaded (`tests/test_fixes_v2.py::test_search_multi_on_the_real_index`); that test needs the Hugging Face model files.
+`pytest` collects 197 tests. On 2026-12-12 all 197 passed on my machine (170 on 2026-10-27, before the guardrails and the model gateway were added). In a re-check on 2026-11-12 in a network-restricted environment, 169 passed and 1 failed because the embedding model could not be downloaded (`tests/test_fixes_v2.py::test_search_multi_on_the_real_index`); that test needs the Hugging Face model files.
 
 Download the dataset from https://archive.ics.uci.edu/dataset/502/online+retail+ii into `data/raw/online_retail_ii/` first. See the dataset page for its license and citation.
 

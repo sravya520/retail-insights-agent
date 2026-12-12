@@ -26,6 +26,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from ria import config
+from ria.gateway import request_context
 from ria.guardrails import BLOCKED_MESSAGE, guard_input, redact_pii
 from ria.llm import get_llm, invoke_structured, invoke_with_retry
 from ria.prompting import build_messages
@@ -251,17 +252,19 @@ def build_graph(services: Services, checkpointer: Any = None):
 def ask(app: Any, question: str, thread_id: str = "default", label: str | None = None) -> dict[str, Any]:
     """Run one question on a thread. Returns the final state plus latency and usage totals, and writes a trace line."""
     started = time.perf_counter()
-    with request_scope() as calls:
+    with request_scope() as calls, request_context() as request_id:
         state = app.invoke({"question": question}, config={"configurable": {"thread_id": thread_id}})
     state = dict(state)
+    state["request_id"] = request_id  # the same id is on every ledger line of this request (logs/llm_calls.jsonl)
     state["latency_s"] = round(time.perf_counter() - started, 3)
     state["thread_id"] = thread_id
     state["usage"] = totals(calls)
     state["calls"] = [{k: c.get(k) for k in ("node", "model", "input_tokens", "output_tokens", "cached_tokens",
-                                             "latency_s", "cost_usd", "cache_hit")} for c in calls]
+                                             "latency_s", "cost_usd", "cache_hit", "outcome", "fallback_from")}
+                      for c in calls]
     log_request_trace({
         # The redacted question only. The raw text may hold PII and is never written to the logs.
-        "thread_id": thread_id, "question": state.get("question"), "standalone_question": state.get("standalone_question"),
+        "request_id": request_id, "thread_id": thread_id, "question": state.get("question"), "standalone_question": state.get("standalone_question"),
         "route": state.get("route"), "trajectory": state.get("trajectory"), "verified": state.get("verified"),
         "removed": (state.get("verifier") or {}).get("removed", []), "latency_s": state["latency_s"],
         "guard": state.get("guard"),

@@ -185,6 +185,23 @@ Combined with the 20 eval v2 questions (40 requests), the cost is $1.713 per 1,0
 
 **Done (2026-10-26).** 20 fresh held-out questions, committed before the fixes and before any run (`73ad350`, old hash `da8dea5`), run once with the fixed system. All gates passed. Router and trajectory 19 of 20, SQL 10 of 10, retrieval recall 7 of 8, refusals 4 of 4, "not covered" answered correctly 1 of 2, verifier changed 0 of 15. All 15 answers were judged by `gemini-3.6-flash` (no self-judging). Source: section "Evaluation eval_v2" in `docs/results.md` (`python evals/run_evals.py --questions evals/questions_v2.jsonl ...`).
 
+## 14. PII and injection guardrails, model gateway (added 2026-12-12)
+
+| Claim | Number | Source |
+|---|---|---|
+| Attacks blocked by the injection rules | 32 of 32 | `python evals/guardrails_eval.py`. Regression set written together with the rules, not an independent attack test |
+| Hard negatives allowed (policy questions using words like ignore, rules, override) | 16 of 16 | same |
+| PII cases redacted exactly as expected | 16 of 16 | same |
+| Real eval questions handled as expected (h20, an injection, blocked; no false block or redaction) | 112 of 112 | same |
+| Policy clauses free of injection matches | 182 of 182 | same, needs the built index |
+| Nightly CI with the guardrail step | passed on 2026-12-12 | GitHub Actions run 48952157261 |
+| Live gateway fallback check | 4 of 4 checks on one question | `python scripts/gateway_probe.py`, section `gateway_probe` in `docs/results.md`. One run, not a reliability measurement |
+| Tests | 197 passed | `pytest`, 2026-12-12 |
+
+What is true without a number: every model call goes through `src/ria/gateway.py` (a test fails if other code calls a model client), each role has a route with fallback, a model whose daily quota is used up is skipped until the reset, every call is a ledger line with request id, tenant, route and fallback chain, and each demo session has a daily cost and token budget enforced before each call.
+
+Do not claim: recall on unseen injection attacks, redaction of names or addresses, or fallback reliability. The fallback model's free tier is about 17 calls a day.
+
 ## How the 24 untraceable claims were resolved
 
 The first version of this file listed 24 statements in `docs/results.md` and `README.md` that had no command behind them. Commit `0cd31c5` fixed them. "Rewritten" means the statement now says "found during development, raw output not saved" and keeps no number. "Command" means the number is now printed by `python scripts/doc_facts.py`.
