@@ -85,6 +85,16 @@ def render_details(meta: dict, key: str) -> None:
                 st.caption(f"Removed ({r.get('reason')}: {r.get('detail')}): {r.get('sentence')}")
         else:
             st.caption("Verifier: not applicable (the question was refused, so there is no answer text to check).")
+        guard = meta.get("guard") or {}
+        if guard.get("blocked"):
+            st.warning("Blocked by the input guard before any model call. Rules matched: "
+                       + ", ".join(f"`{r}`" for r in guard.get("rules") or []))
+        redacted = {**(guard.get("question_pii_redacted") or {})}
+        for k, v in (guard.get("answer_pii_redacted") or {}).items():
+            redacted[k] = redacted.get(k, 0) + v
+        if redacted:
+            st.info("Personal data redacted before it reached the model and the logs: "
+                    + ", ".join(f"{v} × {k}" for k, v in redacted.items()))
         t = meta.get("tokens") or {}
         st.markdown(
             "| Tokens in | Tokens out | Cached in | Cost (USD) | Latency | Model time | Model calls |\n|---|---|---|---|---|---|---|\n"

@@ -49,6 +49,15 @@ def validate_question(question: str) -> str:
     return q
 
 
+def _guard_summary(guard: dict[str, Any] | None) -> dict[str, Any]:
+    """What the guardrails did: whether the question was blocked and by which rules, and how many PII items of each
+    type were redacted from the question and from the answer. Never the PII itself."""
+    g = guard or {}
+    inp = g.get("input") or {}
+    return {"blocked": bool(inp.get("blocked")), "rules": inp.get("rules") or [],
+            "question_pii_redacted": inp.get("pii_found") or {}, "answer_pii_redacted": g.get("output_pii_found") or {}}
+
+
 def shape_answer(state: dict[str, Any]) -> dict[str, Any]:
     """Turn the graph state (from graph.ask) into the dictionary the API and the UI show."""
     sql, rag = state.get("sql"), state.get("rag")
@@ -74,6 +83,7 @@ def shape_answer(state: dict[str, Any]) -> dict[str, Any]:
         "citations": citations,
         "verified": state.get("verified"),
         "removed": (state.get("verifier") or {}).get("removed", []),
+        "guard": _guard_summary(state.get("guard")),
         "tokens": {"input": usage.get("input_tokens", 0), "output": usage.get("output_tokens", 0),
                    "cached": usage.get("cached_tokens", 0), "total": usage.get("total_tokens", 0)},
         "cost_usd": usage.get("cost_usd", 0.0),

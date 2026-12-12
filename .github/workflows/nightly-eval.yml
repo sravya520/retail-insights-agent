@@ -2,7 +2,7 @@ name: nightly-eval
 
 # Every night: run the offline gate tests, then a 10-question eval subset on the real model.
 # The job fails if a gate fails (no unsupported number or citation in a final answer, every out of scope question
-# refused, the SQL guardrail blocks every unsafe query) or if any test fails.
+# refused, the SQL guardrail blocks every unsafe query, the guardrail eval passes) or if any test fails.
 # These gates check safety, not SQL answer accuracy: no step compares SQL results with gold answers, so a wrong
 # number (for example on question h14) does not fail the job.
 # Needs the repository secret GOOGLE_API_KEY. No judge calls and no write to docs/results.md.
@@ -49,6 +49,9 @@ jobs:
           curl -sSL -o data/raw/online_retail_ii.zip "https://archive.ics.uci.edu/static/public/502/online+retail+ii.zip"
           unzip -o data/raw/online_retail_ii.zip -d data/raw/online_retail_ii
           python -I -m ria.sql_db
+
+      - name: Guardrail regression eval (offline, PII redaction and injection blocking, exit code gates)
+        run: python evals/guardrails_eval.py
 
       - name: Gate tests (offline, no API calls)
         run: pytest -q

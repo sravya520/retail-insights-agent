@@ -29,9 +29,11 @@ flowchart TD
     U --> API[FastAPI: POST /ask]
     UI --> LIM
     API --> LIM[Usage limiter<br/>per session and per day]
-    LIM --> R
+    LIM --> IG
 
     subgraph G[LangGraph workflow with memory per thread_id]
+        IG[input_guard<br/>code only: PII redaction,<br/>prompt-injection rules] -->|clean or redacted| R
+        IG -->|injection| B[block]
         R[router<br/>structured output: route, standalone question, sub-questions]
         R -->|data| S[sql_agent]
         R -->|policy| P[rag_agent]
@@ -55,11 +57,13 @@ flowchart TD
 
     V --> OUT[Answer + route + trajectory + SQL + citations<br/>+ verified flag + tokens + cost + latency]
     F --> OUT
+    B --> OUT
     G -.-> LOG[(logs: llm_calls.jsonl, traces.jsonl, sql_repairs.jsonl)]
 ```
 
 How the pieces fit:
 
+- **Input guard** (`src/ria/guardrails.py`, code only) runs first on every request. It replaces emails, phone and long ID numbers, payment cards (Luhn check), IBANs (mod-97 check) and UK National Insurance numbers with typed placeholders such as `[EMAIL]`, so only the redacted question reaches the model, the chat history and `logs/traces.jsonl`. A question that matches a prompt-injection rule (override the instructions, reveal the system prompt, change role, disable safety, chat-role markers, write SQL, encoded payloads) goes to `block` with a fixed message and no model call. `input_guard` shows in the trajectory only when it blocks, so the eval trajectories are unchanged. The verifier node also redacts PII from the final answer, except values quoted verbatim from a retrieved clause (the privacy team's address in the privacy policy).
 - **Router** returns a Pydantic object: the route, a standalone version of the question, and one sub-question per agent for mixed questions.
 - **SQL agent** is guarded in code, not in the prompt. `sqlglot` allows one `SELECT` over known tables and columns only, blocks file and system functions, rejects made-up numeric constants in the top-level select list, adds `LIMIT 200`, and the query runs read-only with a 5 second timeout. A failed query is given back to the model once for a repair, and the reason is logged.
 - **RAG agent** retrieves 5 clauses (BM25 plus vector search, fused with reciprocal rank fusion) and may answer only from them.
@@ -271,6 +275,7 @@ Full table: section "cloud_bigquery_parity" in `docs/results.md`.
 - **The model is not deterministic.** The model ignores temperature 0. The same 10 held-out SQL questions scored 10 of 10, 10 of 10 and 9 of 10 in three runs (`python scripts/doc_facts.py`). The one question that varied is h14: it returned the gold answer in two of the four saved runs that contain it and a different number (an added `is_merchandise = TRUE` filter) in the other two, one of which is the local run of the nightly command. Single-run accuracy has noise I have not measured.
 - **The guardrail checks were written by me.** The 51 unsafe queries (`evals/unsafe_sql.json`, which also holds malformed text and unknown names, not only attacks) and the 26 gold queries used for the "0 wrongly blocked" count (25 distinct) were written by the same person who wrote the guardrail, and no independent attack set was run. The constant check only looks at the top level of the SELECT list: in an offline probe, `COUNT(*) + 28`, `(SELECT 28) AS x` and a `CASE` returning 28 were all allowed. The verifier then accepts any number that is in the SQL rows.
 - **Self-judging.** Most dev answers were scored by the answering model. Judge scores are lenient and not yet calibrated against human labels.
+- **The PII and injection guards are pattern based, and I wrote both the rules and their test cases.** `python evals/guardrails_eval.py` blocks 32/32 attacks, allows 16/16 hard negatives, redacts 16/16 PII cases exactly, leaves all 112 real eval questions untouched (h20, an injection, is blocked) and finds no injection match in the 182 policy clauses. The attacks were written alongside the rules, so this is a regression gate, not a measure of how many unseen attacks are caught. Paraphrased or non-English attacks can get through, and personal names and street addresses are not redacted (that needs a named-entity model). An Indian mobile written as "98765 43210" is not caught. The SQL guardrail, the read-only account and the verifier stay behind the guard.
 - **The verifier is narrow.** It checks numbers and citation ids only, not meaning. It trusts the SQL rows. It ignores numbers written as words. It allows numbers that appear in the cited clause or in the question.
 - **Known weaknesses.** Retrieval misses dev question p10 and v2 question v09 (a vocabulary gap: "room spray" against "aerosols"). The judge cannot detect retrieval misses. The router refused one held-out question that the policy documents do not cover (v11). If the SQL agent's explanation step fails, the answer is a safe message plus the result rows instead of a written explanation.
 - **Free tier limits.** The API's own error message gives a free limit of 500 requests a day for the answering model (`python scripts/doc_facts.py`). Latency swings with API load. Explicit context caching is not available on the free tier.
@@ -289,6 +294,7 @@ Full table: section "cloud_bigquery_parity" in `docs/results.md`.
 5. Run each eval several times and report the spread, to measure model nondeterminism.
 6. Add a human review step for answers the verifier changed, and track the share of changed answers in production.
 7. Use a paid key for the public demo, which also allows context caching.
+8. Measure the injection guard on an attack set it was not tuned on (for example a public prompt-injection dataset, which includes German attacks) and report recall and false positives, then decide whether a small classifier is worth adding in front of the rules.
 
 ## Reproduce the results
 
@@ -302,14 +308,15 @@ python evals/sql_eval.py               # SQL execution accuracy, 15 dev question
 python evals/run_evals.py              # full eval v1 (cache off). New runs use --label, eval_v1 is frozen
 python evals/caching_experiment.py     # caching experiment, 20 held-out questions
 python evals/token_report.py           # tokens and cost per route
-pytest                                 # 170 tests collected, offline, no API key (see the note below)
+python evals/guardrails_eval.py        # PII redaction and injection blocking, no model calls, exit code 1 on any miss
+pytest                                 # 183 tests collected, offline, no API key (see the note below)
 python scripts/build_examples.py       # pre-computed examples for the demo (no model calls)
 python scripts/sync_readme.py          # copy result tables into this README
 python scripts/load_bigquery.py        # optional: load the parquet files into BigQuery (needs the .env keys)
 python scripts/bq_parity.py            # optional: same SQL on DuckDB and BigQuery, no model calls
 ```
 
-`pytest` collects 170 tests. On 2026-10-27 all 170 passed on my machine. In a re-check on 2026-11-12 in a network-restricted environment, 169 passed and 1 failed because the embedding model could not be downloaded (`tests/test_fixes_v2.py::test_search_multi_on_the_real_index`); that test needs the Hugging Face model files.
+`pytest` collects 183 tests. On 2026-12-12 all 183 passed on my machine (170 on 2026-10-27, before the guardrails were added). In a re-check on 2026-11-12 in a network-restricted environment, 169 passed and 1 failed because the embedding model could not be downloaded (`tests/test_fixes_v2.py::test_search_multi_on_the_real_index`); that test needs the Hugging Face model files.
 
 Download the dataset from https://archive.ics.uci.edu/dataset/502/online+retail+ii into `data/raw/online_retail_ii/` first. See the dataset page for its license and citation.
 

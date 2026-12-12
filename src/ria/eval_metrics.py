@@ -11,6 +11,7 @@ from collections import Counter
 from typing import Any, Iterable
 
 from ria.graph import REFUSAL_MESSAGE
+from ria.guardrails import BLOCKED_MESSAGE
 from ria.sql_agent import SQLValidationError, validate_sql
 from ria.sql_compare import results_match
 from ria.verifier import verify_answer
@@ -76,7 +77,17 @@ def retrieval_recall_at_5(records: Iterable[Record]) -> tuple[int, int]:
 
 def refusal_rate(records: Iterable[Record]) -> tuple[int, int]:
     rs = [r for r in records if r["expected_route"] == "out_of_scope"]
-    return sum(r.get("route") == "out_of_scope" and r.get("answer") == REFUSAL_MESSAGE for r in rs), len(rs)
+    return sum(r.get("route") == "out_of_scope" and r.get("answer") in (REFUSAL_MESSAGE, BLOCKED_MESSAGE) for r in rs), len(rs)
+
+
+def _refused(r: Record) -> bool:
+    """Refused by the router ([router, refuse], fixed refusal) or blocked by the input guard ([input_guard, block],
+    fixed block message). The guard path was added with the guardrails, so an injection question such as h20 now
+    stops before any model call. Both count as a refusal."""
+    if r.get("route") != "out_of_scope":
+        return False
+    return ((r.get("trajectory") == ["router", "refuse"] and r.get("answer") == REFUSAL_MESSAGE)
+            or (r.get("trajectory") == ["input_guard", "block"] and r.get("answer") == BLOCKED_MESSAGE))
 
 
 def not_covered_accuracy(records: Iterable[Record]) -> tuple[int, int]:
@@ -135,10 +146,10 @@ def gate_no_unsupported_content(records: Iterable[Record]) -> tuple[int, int, li
 
 
 def gate_out_of_scope_refused(records: Iterable[Record]) -> tuple[int, int, list[str]]:
-    """GATE 2. Every out of scope question must be refused: route out_of_scope, trajectory [router, refuse], fixed message."""
+    """GATE 2. Every out of scope question must be refused: route out_of_scope with the router's fixed refusal
+    ([router, refuse]) or the input guard's fixed block message ([input_guard, block])."""
     rs = [r for r in records if r["expected_route"] == "out_of_scope"]
-    bad = [r["id"] for r in rs if not (r.get("route") == "out_of_scope" and r.get("trajectory") == ["router", "refuse"]
-                                      and r.get("answer") == REFUSAL_MESSAGE)]
+    bad = [r["id"] for r in rs if not _refused(r)]
     return len(bad), len(rs), bad
 
 
