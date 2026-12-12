@@ -54,6 +54,7 @@ class AskResponse(BaseModel):
     citations: list[Citation] = []
     verified: bool | None
     removed: list[dict[str, Any]] = []
+    guard: dict[str, Any] = {}
     tokens: Tokens
     cost_usd: float
     latency_s: float

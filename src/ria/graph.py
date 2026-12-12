@@ -1,4 +1,5 @@
-"""LangGraph workflow: router -> sql_agent and/or rag_agent -> combiner -> verifier, or router -> refuse.
+"""LangGraph workflow: input_guard -> router -> sql_agent and/or rag_agent -> combiner -> verifier, or router -> refuse,
+or input_guard -> block.
 
 Design notes
   * The router returns a Pydantic object (route + a standalone version of the question), so follow-ups
@@ -8,6 +9,11 @@ Design notes
   * The combiner only calls the LLM for route "both". For one agent it passes that agent's answer through.
   * The verifier is plain code (see verifier.py). The refuse node returns a fixed message, no LLM.
   * Every node adds its name to state["trajectory"]. The router starts a fresh list for each request.
+  * input_guard (guardrails.py, plain code) runs first on every request. It replaces the question with a PII-redacted
+    copy, so only the redacted text reaches the model, the chat history and the logs. If the question looks like a
+    prompt injection it goes to block (fixed message, no LLM call). input_guard appears in the trajectory only when it
+    blocks, so the trajectories in the eval sets stay as they were. Its result for every request is in state["guard"].
+  * The verifier node also redacts PII from the final answer, as a second line of defence.
 """
 from __future__ import annotations
 
@@ -20,6 +26,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from ria import config
+from ria.guardrails import BLOCKED_MESSAGE, guard_input, redact_pii
 from ria.llm import get_llm, invoke_structured, invoke_with_retry
 from ria.prompting import build_messages
 from ria.rag_agent import RagAnswer, answer_policy_question
@@ -93,6 +100,7 @@ class State(TypedDict, total=False):
     verified: bool | None
     trajectory: list[str]
     history: list[dict[str, str]]
+    guard: dict[str, Any]
 
 
 @dataclass
@@ -140,6 +148,21 @@ Policy answer:
 
 
 def build_graph(services: Services, checkpointer: Any = None):
+    def input_guard(state: State) -> State:
+        g = guard_input(state["question"])
+        out: State = {"question": g.question, "guard": {"input": g.to_log(), "output_pii_found": {}}}
+        if g.blocked:
+            out.update(route="out_of_scope", standalone_question=g.question, data_question="", policy_question="",
+                       router_reason="blocked by input guard", trajectory=["input_guard"], sql=None, rag=None,
+                       draft="", answer="", verifier=None, verified=None)
+        return out
+
+    def block(state: State) -> State:
+        turn = {"question": state["question"], "standalone": state["standalone_question"],
+                "route": "out_of_scope", "answer": BLOCKED_MESSAGE}
+        return {"answer": BLOCKED_MESSAGE, "trajectory": state["trajectory"] + ["block"],
+                "history": (state.get("history", []) + [turn])[-6:]}
+
     def router(state: State) -> State:
         history = state.get("history", [])
         messages = build_messages(ROUTER_PROMPT, f"Chat history:\n{_history_text(history)}\n\nNew question: {state['question']}")
@@ -184,9 +207,13 @@ def build_graph(services: Services, checkpointer: Any = None):
         res = verify_answer(state["draft"], question=state["standalone_question"],
                             sql_rows=(state.get("sql") or {}).get("rows") or [],
                             chunks=(state.get("rag") or {}).get("chunks") or [])
+        # PII that appears verbatim in the retrieved clauses (the company's own contact details) may be quoted.
+        evidence = "\n".join(c["text"] for c in ((state.get("rag") or {}).get("chunks") or []))
+        out_pii = redact_pii(res.answer, keep_if_in=evidence)
+        guard = {**(state.get("guard") or {}), "output_pii_found": out_pii.found}
         turn = {"question": state["question"], "standalone": state["standalone_question"],
-                "route": state["route"], "answer": res.answer}
-        return {"answer": res.answer, "verified": res.verified, "verifier": res.to_log(),
+                "route": state["route"], "answer": out_pii.text}
+        return {"answer": out_pii.text, "verified": res.verified, "verifier": res.to_log(), "guard": guard,
                 "trajectory": state["trajectory"] + ["verifier"],
                 "history": (state.get("history", []) + [turn])[-6:]}
 
@@ -196,6 +223,9 @@ def build_graph(services: Services, checkpointer: Any = None):
         return {"answer": REFUSAL_MESSAGE, "trajectory": state["trajectory"] + ["refuse"],
                 "history": (state.get("history", []) + [turn])[-6:]}
 
+    def after_guard(state: State) -> str:
+        return "block" if (state.get("guard") or {}).get("input", {}).get("blocked") else "router"
+
     def after_router(state: State) -> str:
         return {"data": "sql_agent", "both": "sql_agent", "policy": "rag_agent"}.get(state["route"], "refuse")
 
@@ -203,16 +233,18 @@ def build_graph(services: Services, checkpointer: Any = None):
         return "rag_agent" if state["route"] == "both" else "combiner"
 
     graph = StateGraph(State)
-    for name, fn in [("router", router), ("sql_agent", sql_agent), ("rag_agent", rag_agent),
-                     ("combiner", combiner), ("verifier", verifier), ("refuse", refuse)]:
+    for name, fn in [("input_guard", input_guard), ("block", block), ("router", router), ("sql_agent", sql_agent),
+                     ("rag_agent", rag_agent), ("combiner", combiner), ("verifier", verifier), ("refuse", refuse)]:
         graph.add_node(name, fn)
-    graph.add_edge(START, "router")
+    graph.add_edge(START, "input_guard")
+    graph.add_conditional_edges("input_guard", after_guard, ["router", "block"])
     graph.add_conditional_edges("router", after_router, ["sql_agent", "rag_agent", "refuse"])
     graph.add_conditional_edges("sql_agent", after_sql, ["rag_agent", "combiner"])
     graph.add_edge("rag_agent", "combiner")
     graph.add_edge("combiner", "verifier")
     graph.add_edge("verifier", END)
     graph.add_edge("refuse", END)
+    graph.add_edge("block", END)
     return graph.compile(checkpointer=checkpointer or MemorySaver())
 
 
@@ -228,9 +260,11 @@ def ask(app: Any, question: str, thread_id: str = "default", label: str | None =
     state["calls"] = [{k: c.get(k) for k in ("node", "model", "input_tokens", "output_tokens", "cached_tokens",
                                              "latency_s", "cost_usd", "cache_hit")} for c in calls]
     log_request_trace({
-        "thread_id": thread_id, "question": question, "standalone_question": state.get("standalone_question"),
+        # The redacted question only. The raw text may hold PII and is never written to the logs.
+        "thread_id": thread_id, "question": state.get("question"), "standalone_question": state.get("standalone_question"),
         "route": state.get("route"), "trajectory": state.get("trajectory"), "verified": state.get("verified"),
         "removed": (state.get("verifier") or {}).get("removed", []), "latency_s": state["latency_s"],
+        "guard": state.get("guard"),
         "model": config.GEMINI_MODEL, "label": label, "layout": config.PROMPT_LAYOUT,
         # Error texts go to the trace log only. The answer never contains them.
         "sql_error": (state.get("sql") or {}).get("error"),
