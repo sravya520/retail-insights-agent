@@ -1,6 +1,7 @@
 """Observability: one JSON line per LLM call, one per request, SQL repair reasons, optional Langfuse.
 
-  logs/llm_calls.jsonl   every LLM call: node, model, input, output and cached tokens, latency, cost, cache hit
+  logs/llm_calls.jsonl   the gateway ledger, one line per model call: node, model, tokens, latency, cost, cache hit,
+                         outcome, request id, tenant, route and fallback chain (see gateway.py)
   logs/traces.jsonl      every request: question, route, trajectory, verified flag, totals (tokens, cost, latency)
   logs/sql_repairs.jsonl every SQL repair attempt with the reason it was needed
 
@@ -69,9 +70,11 @@ def request_scope() -> Iterator[list[dict[str, Any]]]:
 
 def log_llm_call(node: str, model: str, latency_s: float, attempts: int, usage: dict[str, int],
                  error: str | None = None, path: Path | None = None, wait_s: float = 0.0,
-                 cache_hit: bool | None = None) -> dict[str, Any]:
+                 cache_hit: bool | None = None, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """One ledger line per model call. `extra` holds the gateway fields (request id, tenant, route, fallback)."""
+    now = time.time()
     record = {
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "node": node, "model": model,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)), "t": round(now, 3), "node": node, "model": model,
         "latency_s": round(latency_s, 3), "wait_s": round(wait_s, 3), "attempts": attempts, **usage,
         # A cache hit costs nothing. The tokens stored with it are those of the original call.
         "cost_usd": 0.0 if cache_hit else round(cost_usd(model, usage), 8),
@@ -80,6 +83,8 @@ def log_llm_call(node: str, model: str, latency_s: float, attempts: int, usage: 
         record["cache_hit"] = cache_hit  # absent when the cache is switched off
     if error:
         record["error"] = error[:300]
+    record["outcome"] = "error" if error else ("cache_hit" if cache_hit else "ok")
+    record.update(extra or {})
     target = path or LLM_CALLS_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("a", encoding="utf-8") as f:
@@ -91,7 +96,9 @@ def log_llm_call(node: str, model: str, latency_s: float, attempts: int, usage: 
 
 
 def totals(calls: list[dict[str, Any]]) -> dict[str, Any]:
-    """Per-request totals. Cache hits are counted separately and add no tokens, cost or latency."""
+    """Per-request totals. Cache hits are counted separately and add no tokens, cost or latency. Calls the gateway
+    refused for budget never reached a model and are not counted as model calls."""
+    calls = [c for c in calls if c.get("outcome") != "budget_denied"]
     real = [c for c in calls if not c.get("cache_hit")]
     return {
         "llm_calls": len(real), "cache_hits": len(calls) - len(real),

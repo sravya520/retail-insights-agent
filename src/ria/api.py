@@ -16,8 +16,8 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ria import config
-from ria.service import (AskService, InvalidQuestion, LimitReached, UpstreamError, UpstreamQuotaError,
-                         load_examples)
+from ria.service import (AskService, BudgetReached, InvalidQuestion, LimitReached, UpstreamError,
+                         UpstreamQuotaError, load_examples)
 from ria.sql_db import DB_PATH
 
 
@@ -61,6 +61,9 @@ class AskResponse(BaseModel):
     model_latency_s: float = 0.0
     llm_calls: int = 0
     model: str
+    models_used: list[str] = []
+    fallbacks: int = 0
+    request_id: str | None = None
     source: str = "live"
     thread_id: str
     limits: dict[str, Any]
@@ -104,6 +107,8 @@ def create_app(service: AskService | None = None) -> FastAPI:
             d = exc.decision
             raise HTTPException(status_code=429, detail={"code": "limit_reached", "reason": d.reason, "message": d.message,
                                                          "resets_at_utc": d.resets_at_utc})
+        except BudgetReached as exc:
+            raise HTTPException(status_code=429, detail={"code": "budget_exceeded", "message": str(exc)})
         except UpstreamQuotaError:
             raise HTTPException(status_code=503, detail={"code": "model_quota_exhausted", "message":
                                 "The language model's free daily quota is used up. Live questions are paused until it resets."})

@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from ria import config
 from ria.limits import LimitDecision, UsageLimiter, limiter_from_config
+from ria.gateway import BudgetExceeded, tenant_scope
 from ria.llm import LLMError
 from ria.rag_agent import parse_citations
 
@@ -26,6 +27,10 @@ class LimitReached(Exception):
     def __init__(self, decision: LimitDecision) -> None:
         super().__init__(decision.message)
         self.decision = decision
+
+
+class BudgetReached(Exception):
+    """The session's daily model budget (cost or tokens) is used up. No further model calls today."""
 
 
 class UpstreamQuotaError(Exception):
@@ -91,6 +96,9 @@ def shape_answer(state: dict[str, Any]) -> dict[str, Any]:
         "model_latency_s": usage.get("llm_latency_s", 0.0),
         "llm_calls": usage.get("llm_calls", 0),
         "model": config.GEMINI_MODEL,
+        "models_used": sorted({c["model"] for c in (state.get("calls") or []) if c.get("outcome") in ("ok", "cache_hit")}),
+        "fallbacks": sum(1 for c in (state.get("calls") or []) if c.get("fallback_from")),
+        "request_id": state.get("request_id"),
         "source": "live",
     }
 
@@ -124,7 +132,11 @@ class AskService:
             raise LimitReached(decision)
         thread = thread_id or f"{session_id}-{uuid.uuid4().hex[:8]}"
         try:
-            state = graph_ask(self._get_app(), q, thread_id=thread, label="demo")
+            with tenant_scope(session_id):  # every model call of this request counts against the session's budget
+                state = graph_ask(self._get_app(), q, thread_id=thread, label="demo")
+        except BudgetExceeded as exc:
+            self.limiter.refund(session_id)
+            raise BudgetReached(str(exc)) from exc
         except LLMError as exc:
             text = str(exc)
             if "PerDay" in text or "per day" in text:

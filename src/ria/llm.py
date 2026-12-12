@@ -1,4 +1,8 @@
-"""Gemini client with Tenacity retry, a local response cache and per-call logging.
+"""Gemini provider adapter: client construction, Tenacity retry, a local response cache and per-call logging.
+
+Callers never call a model client themselves. invoke_with_retry and invoke_structured hand every call to the model
+gateway (gateway.py), which picks the model from the role's route, falls back to the next model when that can help,
+enforces per-tenant budgets and adds the ledger fields. The gateway calls _call below once per model it tries.
 
 * Only 429 and 5xx are retried. A 429 for the daily quota is not retried. Other errors fail fast.
 * Cache (development only): key = model + full prompt + settings (+ schema for structured calls),
@@ -58,7 +62,18 @@ def is_retryable(exc: BaseException) -> bool:
 
 
 def get_llm(role: str = "default", model: str | None = None, temperature: float | None = None) -> Any:
-    """Build a Gemini chat model. `role` picks the thinking level from config.THINKING_LEVELS."""
+    """What agents ask for. A role with a route in config.MODEL_ROUTES gets a RoutedModel (the gateway picks the model
+    and falls back along the route). An explicit `model`, or a role without a route, gets one client."""
+    if model is None and role in config.MODEL_ROUTES:
+        from ria.gateway import RoutedModel
+        if not config.GOOGLE_API_KEY:
+            raise LLMError("GOOGLE_API_KEY is not set. Copy .env.example to .env and add your key.")
+        return RoutedModel(role, list(config.MODEL_ROUTES[role]), temperature)
+    return build_client(role, model, temperature)
+
+
+def build_client(role: str = "default", model: str | None = None, temperature: float | None = None) -> Any:
+    """Build one Gemini chat model. `role` picks the thinking level from config.THINKING_LEVELS."""
     from langchain_google_genai import ChatGoogleGenerativeAI
 
     if not config.GOOGLE_API_KEY:
@@ -129,18 +144,24 @@ def _text(content: Any) -> str:
 
 # ---------------------------------------------------------------- core call
 
+def model_name(llm: Any) -> str:
+    return getattr(llm, "model", None) or getattr(llm, "model_name", None) or config.GEMINI_MODEL
+
+
 def _call(llm: Any, invoke: Callable[[], Any], node: str, key: str,
           encode: Callable[[Any], dict[str, Any]], decode: Callable[[dict[str, Any]], Any],
-          usage_of: Callable[[Any], dict[str, int]]) -> Any:
-    """Cache lookup, then retry loop, then logging. latency_s is model time only. wait_s is pacing and backoff."""
-    model = getattr(llm, "model", config.GEMINI_MODEL)
+          usage_of: Callable[[Any], dict[str, int]], extra: dict[str, Any] | None = None) -> tuple[Any, dict[str, Any]]:
+    """One model, one call: cache lookup, then retry loop, then one ledger line. Only the gateway calls this.
+    Returns (response, ledger record). latency_s is model time only. wait_s is pacing and backoff."""
+    model = model_name(llm)
     use_cache = config.LLM_CACHE_ENABLED
     if use_cache:
         started = time.perf_counter()
         hit = _cache_get(key)
         if hit is not None:
-            log_llm_call(node, model, time.perf_counter() - started, 0, hit.get("usage", {}), cache_hit=True)
-            return decode(hit)
+            record = log_llm_call(node, model, time.perf_counter() - started, 0, hit.get("usage", {}), cache_hit=True,
+                                  extra=extra)
+            return decode(hit), record
 
     attempts = 0
     busy = 0.0
@@ -166,22 +187,23 @@ def _call(llm: Any, invoke: Callable[[], Any], node: str, key: str,
         response = _invoke()
     except Exception as exc:  # noqa: BLE001
         log_llm_call(node, model, busy, attempts, {}, error=f"{type(exc).__name__}: {exc}",
-                     wait_s=time.perf_counter() - start - busy, cache_hit=False if use_cache else None)
+                     wait_s=time.perf_counter() - start - busy, cache_hit=False if use_cache else None, extra=extra)
         raise LLMError(f"Gemini call failed ({type(exc).__name__}): {exc}") from exc
     usage = usage_of(response)
-    log_llm_call(node, model, busy, attempts, usage, wait_s=time.perf_counter() - start - busy,
-                 cache_hit=False if use_cache else None)
+    record = log_llm_call(node, model, busy, attempts, usage, wait_s=time.perf_counter() - start - busy,
+                          cache_hit=False if use_cache else None, extra=extra)
     if use_cache:
         _cache_put(key, {**encode(response), "usage": usage})
-    return response
+    return response, record
 
 
 def invoke_with_retry(llm: Any, messages: Any, node: str = "llm") -> Any:
-    """Plain text call. Returns an object with .content (text) and .usage_metadata."""
+    """Plain text call through the gateway. Returns an object with .content (text) and .usage_metadata."""
     from langchain_core.messages import AIMessage
+    from ria.gateway import route_call
 
-    reply = _call(
-        llm, lambda: llm.invoke(messages), node, cache_key(llm, messages),
+    reply = route_call(
+        llm, node, invoke=lambda c: c.invoke(messages), key=lambda c: cache_key(c, messages),
         encode=lambda r: {"content": _text(r.content)}, decode=lambda d: AIMessage(content=d["content"]),
         usage_of=usage_from_response)
     if not isinstance(reply.content, str):  # Gemini can return a list of content parts: always give callers text
@@ -190,11 +212,13 @@ def invoke_with_retry(llm: Any, messages: Any, node: str = "llm") -> Any:
 
 
 def invoke_structured(llm: Any, messages: Any, schema: Any, node: str = "llm") -> Any:
-    """Structured output call. Returns an instance of the Pydantic class `schema`."""
-    structured = llm.with_structured_output(schema, include_raw=True)
+    """Structured output call through the gateway. Returns an instance of the Pydantic class `schema`."""
+    from ria.gateway import route_call
 
-    def run() -> Any:
-        result = structured.invoke(messages)
+    schema_name = json.dumps(schema.model_json_schema(), sort_keys=True)
+
+    def run(client: Any) -> Any:
+        result = client.with_structured_output(schema, include_raw=True).invoke(messages)
         if result.get("parsed") is None:
             raise ValueError(f"Model output did not match {schema.__name__}: {result.get('parsing_error')}")
         return result
@@ -202,8 +226,8 @@ def invoke_structured(llm: Any, messages: Any, schema: Any, node: str = "llm") -
     def usage_of(result: Any) -> dict[str, int]:
         return usage_from_response(result["raw"]) if result.get("raw") is not None else {}
 
-    result = _call(
-        llm, run, node, cache_key(llm, messages, schema_name=json.dumps(schema.model_json_schema(), sort_keys=True)),
+    result = route_call(
+        llm, node, invoke=run, key=lambda c: cache_key(c, messages, schema_name=schema_name),
         encode=lambda r: {"parsed": r["parsed"].model_dump()},
         decode=lambda d: {"parsed": schema(**d["parsed"]), "raw": None}, usage_of=usage_of)
     return result["parsed"]
